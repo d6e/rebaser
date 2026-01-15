@@ -35,54 +35,47 @@ pub fn cherry_pick(
         .decode()
         .map_err(|e| RebaserError::Git(format!("Failed to decode commit: {}", e)))?;
 
-    // Get the original commit's parent tree for the three-way merge
-    let original_parent_tree = {
+    let git_dir = repo.workdir();
+
+    // Perform three-way merge using git merge-tree
+    // We need to use commits, not trees. We have the original commit and new_parent commit.
+    // The merge base should be the original commit's parent.
+    // Get the original commit's parent commit OID
+    let original_parent_commit = {
         let parents: Vec<_> = decoded.parents().collect();
         if let Some(parent_oid) = parents.first() {
-            let parent_oid_owned: ObjectId = (*parent_oid).into();
-            let parent_commit = repo
-                .inner()
-                .find_commit(parent_oid_owned)
-                .map_err(|e| RebaserError::ObjectNotFound(format!("{}: {}", parent_oid, e)))?;
-            let parent_decoded = parent_commit
-                .decode()
-                .map_err(|e| RebaserError::Git(format!("Failed to decode parent: {}", e)))?;
-            parent_decoded.tree()
+            (*parent_oid).to_string()
         } else {
-            // Root commit: use empty tree
-            ObjectId::empty_tree(gix::hash::Kind::Sha1)
+            // Root commit: we need to handle this specially
+            // For root commits, use --allow-unrelated-histories
+            String::new()
         }
     };
 
-    let git_dir = repo.workdir();
-
-    // Use git merge-tree to do a three-way merge:
-    // - base: original commit's parent tree
-    // - ours: new_parent's tree
-    // - theirs: original commit's tree
-    let new_parent_commit = repo
-        .inner()
-        .find_commit(new_parent)
-        .map_err(|e| RebaserError::ObjectNotFound(format!("{}: {}", new_parent, e)))?;
-    let new_parent_decoded = new_parent_commit
-        .decode()
-        .map_err(|e| RebaserError::Git(format!("Failed to decode new parent: {}", e)))?;
-    let new_parent_tree = new_parent_decoded.tree();
-
-    let original_tree = decoded.tree();
-
-    // Perform three-way merge using git merge-tree with --write-tree mode
-    // This uses commits/trees as merge inputs and handles content merges properly
-    let merge_output = std::process::Command::new("git")
-        .args([
-            "merge-tree",
-            "--write-tree",
-            &format!("--merge-base={}", original_parent_tree),
-            &new_parent_tree.to_string(),
-            &original_tree.to_string(),
-        ])
-        .current_dir(git_dir)
-        .output()?;
+    let merge_output = if original_parent_commit.is_empty() {
+        // Root commit case: merge with unrelated histories
+        std::process::Command::new("git")
+            .args([
+                "merge-tree",
+                "--write-tree",
+                "--allow-unrelated-histories",
+                &new_parent.to_string(),
+                &original_oid.to_string(),
+            ])
+            .current_dir(git_dir)
+            .output()?
+    } else {
+        std::process::Command::new("git")
+            .args([
+                "merge-tree",
+                "--write-tree",
+                &format!("--merge-base={}", original_parent_commit),
+                &new_parent.to_string(),
+                &original_oid.to_string(),
+            ])
+            .current_dir(git_dir)
+            .output()?
+    };
 
     let merged_tree = if merge_output.status.success() {
         let tree_str = String::from_utf8_lossy(&merge_output.stdout)
