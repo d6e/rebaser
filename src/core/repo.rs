@@ -163,8 +163,7 @@ impl Repository {
             let parents: Vec<_> = decoded.parents().collect();
 
             if let Some(parent) = parents.first() {
-                return ObjectId::from_hex(parent.as_bytes())
-                    .map_err(|e| RebaserError::Git(format!("Invalid parent OID: {}", e)));
+                return Ok((*parent).into());
             }
         }
         Err(RebaserError::EmptyRange)

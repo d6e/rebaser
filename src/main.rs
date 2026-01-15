@@ -217,6 +217,8 @@ fn cmd_author(
     use rebaser::ops::author::change_author;
 
     let config = SignatureConfig { name, email, time };
+    let head_oid = repo.resolve_rev("HEAD")?;
+    let mut new_head = None;
 
     for commit_ref in commits {
         let oid = repo.resolve_rev(commit_ref)?;
@@ -228,6 +230,14 @@ fn cmd_author(
 
         let new_oid = change_author(repo, oid, &config, None)?;
         println!("Changed author: {} -> {}", &oid.to_string()[..7], &new_oid.to_string()[..7]);
+
+        if oid == head_oid {
+            new_head = Some(new_oid);
+        }
+    }
+
+    if let Some(oid) = new_head {
+        update_head(repo, oid)?;
     }
 
     Ok(())
@@ -245,6 +255,8 @@ fn cmd_committer(
     use rebaser::ops::author::change_committer;
 
     let config = SignatureConfig { name, email, time };
+    let head_oid = repo.resolve_rev("HEAD")?;
+    let mut new_head = None;
 
     for commit_ref in commits {
         let oid = repo.resolve_rev(commit_ref)?;
@@ -256,6 +268,14 @@ fn cmd_committer(
 
         let new_oid = change_committer(repo, oid, &config, None)?;
         println!("Changed committer: {} -> {}", &oid.to_string()[..7], &new_oid.to_string()[..7]);
+
+        if oid == head_oid {
+            new_head = Some(new_oid);
+        }
+    }
+
+    if let Some(oid) = new_head {
+        update_head(repo, oid)?;
     }
 
     Ok(())
@@ -270,6 +290,7 @@ fn cmd_reword(
     use rebaser::ops::reword::reword_commit;
 
     let oid = repo.resolve_rev(commit_ref)?;
+    let head_oid = repo.resolve_rev("HEAD")?;
 
     if global.dry_run {
         println!("Would reword {} to: {}", &oid.to_string()[..7], message.lines().next().unwrap_or(""));
@@ -278,6 +299,11 @@ fn cmd_reword(
 
     let new_oid = reword_commit(repo, oid, message, None)?;
     println!("Reworded: {} -> {}", &oid.to_string()[..7], &new_oid.to_string()[..7]);
+
+    // Update HEAD if we modified it
+    if oid == head_oid {
+        update_head(repo, new_oid)?;
+    }
 
     Ok(())
 }
@@ -415,6 +441,25 @@ fn cmd_drop(
     let new_tip = drop_commits(repo, &all_oids, &drop_indices, base_parent)?;
     println!("Dropped {} commits. New tip: {}", drop_indices.len(), &new_tip.to_string()[..7]);
 
+    Ok(())
+}
+
+fn update_head(repo: &Repository, new_oid: gix::ObjectId) -> Result<()> {
+    if let Some(branch) = repo.current_branch()? {
+        let ref_name = format!("refs/heads/{}", branch);
+        repo.update_ref(&ref_name, new_oid, "rebaser: update")?;
+    }
+    // Reset working tree
+    let output = std::process::Command::new("git")
+        .args(["reset", "--hard", &new_oid.to_string()])
+        .current_dir(repo.workdir())
+        .output()?;
+    if !output.status.success() {
+        return Err(rebaser::error::RebaserError::Git(format!(
+            "Failed to reset: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
     Ok(())
 }
 

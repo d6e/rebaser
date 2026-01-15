@@ -25,7 +25,7 @@ pub fn change_author(
         decoded
             .parents()
             .next()
-            .map(|p| ObjectId::from_hex(p.as_bytes()).unwrap())
+            .map(|p| p.into())
             .unwrap_or(commit_oid)
     });
 
@@ -109,7 +109,7 @@ pub fn change_committer(
         decoded
             .parents()
             .next()
-            .map(|p| ObjectId::from_hex(p.as_bytes()).unwrap())
+            .map(|p| p.into())
             .unwrap_or(commit_oid)
     });
 

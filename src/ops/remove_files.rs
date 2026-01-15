@@ -34,7 +34,7 @@ pub fn remove_files_from_commit(
         decoded
             .parents()
             .next()
-            .map(|p| ObjectId::from_hex(p.as_bytes()).unwrap())
+            .map(|p| p.into())
             .unwrap_or(commit_oid)
     });
 
