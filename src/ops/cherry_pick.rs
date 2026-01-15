@@ -18,6 +18,8 @@ pub struct CommitModifications {
 }
 
 /// Cherry-pick a commit onto a new parent, optionally with modifications
+/// This performs a proper three-way merge to apply only the changes introduced
+/// by the original commit, rather than copying its entire tree.
 pub fn cherry_pick(
     repo: &Repository,
     original_oid: ObjectId,
@@ -33,11 +35,93 @@ pub fn cherry_pick(
         .decode()
         .map_err(|e| RebaserError::Git(format!("Failed to decode commit: {}", e)))?;
 
-    // Get the tree (or modified tree if removing files)
-    let tree = if mods.remove_paths.is_empty() {
-        decoded.tree()
+    // Get the original commit's parent tree for the three-way merge
+    let original_parent_tree = {
+        let parents: Vec<_> = decoded.parents().collect();
+        if let Some(parent_oid) = parents.first() {
+            let parent_oid_owned: ObjectId = (*parent_oid).into();
+            let parent_commit = repo
+                .inner()
+                .find_commit(parent_oid_owned)
+                .map_err(|e| RebaserError::ObjectNotFound(format!("{}: {}", parent_oid, e)))?;
+            let parent_decoded = parent_commit
+                .decode()
+                .map_err(|e| RebaserError::Git(format!("Failed to decode parent: {}", e)))?;
+            parent_decoded.tree()
+        } else {
+            // Root commit: use empty tree
+            ObjectId::empty_tree(gix::hash::Kind::Sha1)
+        }
+    };
+
+    let git_dir = repo.workdir();
+
+    // Use git merge-tree to do a three-way merge:
+    // - base: original commit's parent tree
+    // - ours: new_parent's tree
+    // - theirs: original commit's tree
+    let new_parent_commit = repo
+        .inner()
+        .find_commit(new_parent)
+        .map_err(|e| RebaserError::ObjectNotFound(format!("{}: {}", new_parent, e)))?;
+    let new_parent_decoded = new_parent_commit
+        .decode()
+        .map_err(|e| RebaserError::Git(format!("Failed to decode new parent: {}", e)))?;
+    let new_parent_tree = new_parent_decoded.tree();
+
+    let original_tree = decoded.tree();
+
+    // Perform three-way merge using git merge-tree with --write-tree mode
+    // This uses commits/trees as merge inputs and handles content merges properly
+    let merge_output = std::process::Command::new("git")
+        .args([
+            "merge-tree",
+            "--write-tree",
+            &format!("--merge-base={}", original_parent_tree),
+            &new_parent_tree.to_string(),
+            &original_tree.to_string(),
+        ])
+        .current_dir(git_dir)
+        .output()?;
+
+    let merged_tree = if merge_output.status.success() {
+        let tree_str = String::from_utf8_lossy(&merge_output.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        ObjectId::from_hex(tree_str.as_bytes())
+            .map_err(|e| RebaserError::Git(format!("Invalid tree OID from merge-tree: {}", e)))?
     } else {
-        remove_files_from_tree(repo, decoded.tree(), &mods.remove_paths)?
+        // Non-zero exit might still have a tree on first line (with conflicts)
+        let stdout = String::from_utf8_lossy(&merge_output.stdout);
+        let stderr = String::from_utf8_lossy(&merge_output.stderr);
+
+        // Try to extract tree from first line
+        if let Some(first_line) = stdout.lines().next() {
+            let tree_str = first_line.trim();
+            if tree_str.len() == 40
+                && tree_str.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                // Got a tree, but there are conflicts
+                return Err(RebaserError::Git(format!(
+                    "Merge conflict while cherry-picking {}:\n{}",
+                    original_oid, stdout
+                )));
+            }
+        }
+        return Err(RebaserError::Git(format!(
+            "merge-tree failed: {} {}",
+            stderr, stdout
+        )));
+    };
+
+    // Apply file removals if any
+    let final_tree = if mods.remove_paths.is_empty() {
+        merged_tree
+    } else {
+        remove_files_from_tree(repo, merged_tree, &mods.remove_paths)?
     };
 
     // Get message
@@ -72,14 +156,17 @@ pub fn cherry_pick(
         format!("{} +0000", decoded.committer().time.seconds)
     });
 
-    let git_dir = repo.workdir();
-
     let mut cmd = std::process::Command::new("git");
-    cmd.args(["commit-tree", &tree.to_string(), "-p", &new_parent.to_string()])
-        .current_dir(git_dir)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    cmd.args([
+        "commit-tree",
+        &final_tree.to_string(),
+        "-p",
+        &new_parent.to_string(),
+    ])
+    .current_dir(git_dir)
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
 
     cmd.env("GIT_AUTHOR_NAME", author_name);
     cmd.env("GIT_AUTHOR_EMAIL", author_email);
