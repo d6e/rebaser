@@ -31,6 +31,10 @@ pub struct GlobalOpts {
     /// Force operation even if working tree is dirty
     #[arg(long, global = true)]
     pub force: bool,
+
+    /// Skip merge commits in the range instead of erroring
+    #[arg(long, global = true)]
+    pub skip_merges: bool,
 }
 
 #[derive(Subcommand)]

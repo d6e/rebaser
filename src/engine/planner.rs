@@ -2,7 +2,7 @@ use gix::ObjectId;
 
 use crate::config::schema::{CommitRef, Operation, RebaseScript};
 use crate::config::CommitRange;
-use crate::core::Repository;
+use crate::core::{RangeOptions, Repository};
 use crate::error::{RebaserError, Result};
 
 /// A planned operation with resolved commit OIDs
@@ -54,6 +54,15 @@ pub struct RebasePlan {
 
 /// Create an execution plan from a script
 pub fn create_plan(repo: &Repository, script: &RebaseScript) -> Result<RebasePlan> {
+    create_plan_with_opts(repo, script, &RangeOptions::default())
+}
+
+/// Create an execution plan from a script with options
+pub fn create_plan_with_opts(
+    repo: &Repository,
+    script: &RebaseScript,
+    opts: &RangeOptions,
+) -> Result<RebasePlan> {
     // Resolve the range
     let range = if let Some(base) = &script.range.base {
         CommitRange::parse(&format!("{}..HEAD", base))?
@@ -67,12 +76,12 @@ pub fn create_plan(repo: &Repository, script: &RebaseScript) -> Result<RebasePla
     };
 
     let commits: Vec<ObjectId> = repo
-        .commits_in_range(&range)?
+        .commits_in_range_with_opts(&range, opts)?
         .iter()
         .map(|c| c.id)
         .collect();
 
-    let base_parent = repo.get_base_parent(&range)?;
+    let base_parent = repo.get_base_parent_with_opts(&range, opts)?;
     let branch = repo.current_branch()?;
 
     // Convert operations to planned operations

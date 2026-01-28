@@ -3,4 +3,4 @@ pub mod repo;
 pub mod signature;
 pub mod tree;
 
-pub use repo::Repository;
+pub use repo::{RangeOptions, Repository};

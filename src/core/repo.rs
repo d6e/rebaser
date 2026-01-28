@@ -5,6 +5,13 @@ use gix::ObjectId;
 use crate::config::CommitRange;
 use crate::error::{RebaserError, Result};
 
+/// Options for retrieving commits in a range
+#[derive(Debug, Clone, Default)]
+pub struct RangeOptions {
+    /// Skip merge commits instead of erroring
+    pub skip_merges: bool,
+}
+
 /// Wrapper around gix::Repository with convenience methods
 pub struct Repository {
     inner: gix::Repository,
@@ -39,6 +46,15 @@ impl Repository {
     /// Get commits in a range, oldest first
     /// Uses git rev-list for reliable range parsing
     pub fn commits_in_range(&self, range: &CommitRange) -> Result<Vec<gix::Commit<'_>>> {
+        self.commits_in_range_with_opts(range, &RangeOptions::default())
+    }
+
+    /// Get commits in a range with options
+    pub fn commits_in_range_with_opts(
+        &self,
+        range: &CommitRange,
+        opts: &RangeOptions,
+    ) -> Result<Vec<gix::Commit<'_>>> {
         let range_str = range.to_range_string();
         let git_dir = self.workdir();
 
@@ -80,6 +96,9 @@ impl Repository {
                     .map_err(|e| RebaserError::Git(format!("Failed to decode: {}", e)))?;
 
                 if decoded.parents().count() > 1 {
+                    if opts.skip_merges {
+                        continue;
+                    }
                     return Err(RebaserError::MergeCommitNotSupported(oid.to_string()));
                 }
             }
@@ -153,7 +172,16 @@ impl Repository {
 
     /// Get the base commit (parent of first commit in range)
     pub fn get_base_parent(&self, range: &CommitRange) -> Result<ObjectId> {
-        let commits = self.commits_in_range(range)?;
+        self.get_base_parent_with_opts(range, &RangeOptions::default())
+    }
+
+    /// Get the base commit with options
+    pub fn get_base_parent_with_opts(
+        &self,
+        range: &CommitRange,
+        opts: &RangeOptions,
+    ) -> Result<ObjectId> {
+        let commits = self.commits_in_range_with_opts(range, opts)?;
         if let Some(first) = commits.first() {
             let decoded = first
                 .decode()

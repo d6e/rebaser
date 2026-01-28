@@ -2,14 +2,20 @@ use std::path::Path;
 
 use clap::Parser;
 
-use rebaser::cli::{Cli, Commands, ListFormat};
+use rebaser::cli::{Cli, Commands, GlobalOpts, ListFormat};
 use rebaser::config::{parse_script, CommitRange};
 use rebaser::core::commit::CommitInfo;
-use rebaser::core::Repository;
+use rebaser::core::{RangeOptions, Repository};
 use rebaser::engine::executor::{execute_plan, ExecuteOptions};
-use rebaser::engine::planner::create_plan;
+use rebaser::engine::planner::create_plan_with_opts;
 use rebaser::engine::rollback;
 use rebaser::error::Result;
+
+fn range_opts(global: &GlobalOpts) -> RangeOptions {
+    RangeOptions {
+        skip_merges: global.skip_merges,
+    }
+}
 
 fn main() {
     if let Err(e) = run() {
@@ -31,8 +37,8 @@ fn run() -> Result<()> {
     match cli.command {
         Commands::Run(args) => cmd_run(&repo, &args.script, args.backup, &cli.global)?,
         Commands::Validate(args) => cmd_validate(&args.script)?,
-        Commands::Init(args) => cmd_init(&repo, &args.range, args.output.as_deref())?,
-        Commands::List(args) => cmd_list(&repo, &args.range, &args.format)?,
+        Commands::Init(args) => cmd_init(&repo, &args.range, args.output.as_deref(), &cli.global)?,
+        Commands::List(args) => cmd_list(&repo, &args.range, &args.format, &cli.global)?,
         Commands::Abort => cmd_abort(&repo)?,
         Commands::Status => cmd_status(&repo)?,
         Commands::Author(args) => {
@@ -65,10 +71,10 @@ fn cmd_run(
     repo: &Repository,
     script_path: &Path,
     backup: bool,
-    global: &rebaser::cli::GlobalOpts,
+    global: &GlobalOpts,
 ) -> Result<()> {
     let script = parse_script(script_path)?;
-    let plan = create_plan(repo, &script)?;
+    let plan = create_plan_with_opts(repo, &script, &range_opts(global))?;
 
     let opts = ExecuteOptions {
         dry_run: global.dry_run,
@@ -95,9 +101,14 @@ fn cmd_validate(script_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_init(repo: &Repository, range_str: &str, output: Option<&Path>) -> Result<()> {
+fn cmd_init(
+    repo: &Repository,
+    range_str: &str,
+    output: Option<&Path>,
+    global: &GlobalOpts,
+) -> Result<()> {
     let range = CommitRange::parse(range_str)?;
-    let commits = repo.commits_in_range(&range)?;
+    let commits = repo.commits_in_range_with_opts(&range, &range_opts(global))?;
 
     let mut toml = String::new();
     toml.push_str("[range]\n");
@@ -130,9 +141,14 @@ fn cmd_init(repo: &Repository, range_str: &str, output: Option<&Path>) -> Result
     Ok(())
 }
 
-fn cmd_list(repo: &Repository, range_str: &str, format: &ListFormat) -> Result<()> {
+fn cmd_list(
+    repo: &Repository,
+    range_str: &str,
+    format: &ListFormat,
+    global: &GlobalOpts,
+) -> Result<()> {
     let range = CommitRange::parse(range_str)?;
-    let commits = repo.commits_in_range(&range)?;
+    let commits = repo.commits_in_range_with_opts(&range, &range_opts(global))?;
 
     let infos: Vec<CommitInfo> = commits
         .iter()
@@ -211,7 +227,7 @@ fn cmd_author(
     name: Option<String>,
     email: Option<String>,
     time: Option<String>,
-    global: &rebaser::cli::GlobalOpts,
+    global: &GlobalOpts,
 ) -> Result<()> {
     use rebaser::config::schema::SignatureConfig;
     use rebaser::ops::author::change_author;
@@ -249,7 +265,7 @@ fn cmd_committer(
     name: Option<String>,
     email: Option<String>,
     time: Option<String>,
-    global: &rebaser::cli::GlobalOpts,
+    global: &GlobalOpts,
 ) -> Result<()> {
     use rebaser::config::schema::SignatureConfig;
     use rebaser::ops::author::change_committer;
@@ -285,7 +301,7 @@ fn cmd_reword(
     repo: &Repository,
     commit_ref: &str,
     message: &str,
-    global: &rebaser::cli::GlobalOpts,
+    global: &GlobalOpts,
 ) -> Result<()> {
     use rebaser::ops::reword::reword_commit;
 
@@ -312,7 +328,7 @@ fn cmd_remove_files(
     repo: &Repository,
     commits: &[String],
     paths: &[String],
-    global: &rebaser::cli::GlobalOpts,
+    global: &GlobalOpts,
 ) -> Result<()> {
     use rebaser::ops::remove_files::remove_files_from_commit;
 
@@ -335,7 +351,7 @@ fn cmd_squash(
     repo: &Repository,
     commits: &[String],
     message: Option<&str>,
-    global: &rebaser::cli::GlobalOpts,
+    global: &GlobalOpts,
 ) -> Result<()> {
     use rebaser::ops::squash::squash_commits;
 
@@ -358,7 +374,7 @@ fn cmd_squash(
 fn cmd_fixup(
     repo: &Repository,
     commits: &[String],
-    global: &rebaser::cli::GlobalOpts,
+    global: &GlobalOpts,
 ) -> Result<()> {
     use rebaser::ops::squash::fixup_commits;
 
@@ -382,7 +398,7 @@ fn cmd_reorder(
     repo: &Repository,
     order_str: &str,
     base: Option<&str>,
-    global: &rebaser::cli::GlobalOpts,
+    global: &GlobalOpts,
 ) -> Result<()> {
     use rebaser::ops::reorder::reorder_commits;
 
@@ -396,9 +412,10 @@ fn cmd_reorder(
 
     let base_ref = base.unwrap_or("HEAD~10");
     let range = CommitRange::parse(&format!("{}..HEAD", base_ref))?;
-    let commits = repo.commits_in_range(&range)?;
+    let opts = range_opts(global);
+    let commits = repo.commits_in_range_with_opts(&range, &opts)?;
     let oids: Vec<_> = commits.iter().map(|c| c.id).collect();
-    let base_parent = repo.get_base_parent(&range)?;
+    let base_parent = repo.get_base_parent_with_opts(&range, &opts)?;
 
     if global.dry_run {
         println!("Would reorder commits to: {:?}", order);
@@ -414,13 +431,14 @@ fn cmd_reorder(
 fn cmd_drop(
     repo: &Repository,
     commits: &[String],
-    global: &rebaser::cli::GlobalOpts,
+    global: &GlobalOpts,
 ) -> Result<()> {
     use rebaser::ops::drop::drop_commits;
 
     // For simplicity, we'll work with the last N commits
     let range = CommitRange::parse("HEAD~20..HEAD")?;
-    let all_commits = repo.commits_in_range(&range)?;
+    let opts = range_opts(global);
+    let all_commits = repo.commits_in_range_with_opts(&range, &opts)?;
     let all_oids: Vec<_> = all_commits.iter().map(|c| c.id).collect();
 
     // Find indices of commits to drop
@@ -437,7 +455,7 @@ fn cmd_drop(
         return Ok(());
     }
 
-    let base_parent = repo.get_base_parent(&range)?;
+    let base_parent = repo.get_base_parent_with_opts(&range, &opts)?;
     let new_tip = drop_commits(repo, &all_oids, &drop_indices, base_parent)?;
     println!("Dropped {} commits. New tip: {}", drop_indices.len(), &new_tip.to_string()[..7]);
 
