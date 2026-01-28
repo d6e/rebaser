@@ -316,9 +316,10 @@ fn cmd_reword(
     let new_oid = reword_commit(repo, oid, message, None)?;
     println!("Reworded: {} -> {}", &oid.to_string()[..7], &new_oid.to_string()[..7]);
 
-    // Update HEAD if we modified it
-    if oid == head_oid {
-        update_head(repo, new_oid)?;
+    // Rebase descendants and update HEAD
+    let final_head = rebase_descendants_and_update(repo, oid, new_oid, head_oid)?;
+    if final_head != head_oid {
+        println!("Updated HEAD: {}", &final_head.to_string()[..7]);
     }
 
     Ok(())
@@ -353,20 +354,105 @@ fn cmd_squash(
     message: Option<&str>,
     global: &GlobalOpts,
 ) -> Result<()> {
-    use rebaser::ops::squash::squash_commits;
+    use rebaser::ops::cherry_pick::{cherry_pick, CommitModifications};
 
     let oids: Vec<_> = commits
         .iter()
         .map(|c| repo.resolve_rev(c))
         .collect::<Result<_>>()?;
 
+    if oids.len() < 2 {
+        return Err(rebaser::error::RebaserError::ConfigValidation {
+            message: "Need at least 2 commits to squash".to_string(),
+        });
+    }
+
     if global.dry_run {
         println!("Would squash {} commits", oids.len());
         return Ok(());
     }
 
-    let new_oid = squash_commits(repo, &oids, message, None)?;
-    println!("Squashed {} commits -> {}", oids.len(), &new_oid.to_string()[..7]);
+    let head_oid = repo.resolve_rev("HEAD")?;
+
+    // Get the range from first commit's parent to HEAD
+    let first_oid = oids[0];
+    let last_oid = *oids.last().unwrap();
+
+    // Get first commit's parent as the base
+    let first_commit = repo.inner().find_commit(first_oid)
+        .map_err(|e| rebaser::error::RebaserError::ObjectNotFound(format!("{}: {}", first_oid, e)))?;
+    let first_decoded = first_commit.decode()
+        .map_err(|e| rebaser::error::RebaserError::Git(format!("Failed to decode: {}", e)))?;
+    let base_parent: gix::ObjectId = first_decoded.parents().next()
+        .map(|p| p.into())
+        .ok_or_else(|| rebaser::error::RebaserError::ConfigValidation {
+            message: "Cannot squash root commit".to_string(),
+        })?;
+
+    // Get all commits from base to HEAD
+    let output = std::process::Command::new("git")
+        .args(["rev-list", "--reverse", &format!("{}..{}", base_parent, head_oid)])
+        .current_dir(repo.workdir())
+        .output()?;
+
+    if !output.status.success() {
+        return Err(rebaser::error::RebaserError::Git(format!(
+            "Failed to get commit range: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let all_oids: Vec<gix::ObjectId> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| gix::ObjectId::from_hex(l.trim().as_bytes())
+            .map_err(|e| rebaser::error::RebaserError::Git(format!("Invalid OID: {}", e))))
+        .collect::<Result<_>>()?;
+
+    // Build set of commits to squash
+    let squash_set: std::collections::HashSet<_> = oids.iter().copied().collect();
+
+    // Build combined message if not provided
+    let combined_message = if let Some(msg) = message {
+        msg.to_string()
+    } else {
+        let mut parts = Vec::new();
+        for oid in &oids {
+            let commit = repo.inner().find_commit(*oid)
+                .map_err(|e| rebaser::error::RebaserError::ObjectNotFound(format!("{}: {}", oid, e)))?;
+            let decoded = commit.decode()
+                .map_err(|e| rebaser::error::RebaserError::Git(format!("Failed to decode: {}", e)))?;
+            parts.push(decoded.message.to_string());
+        }
+        parts.join("\n\n")
+    };
+
+    // Replay commits, squashing the specified ones into the first
+    let mut current_parent = base_parent;
+
+    for commit_oid in all_oids {
+        if squash_set.contains(&commit_oid) {
+            if commit_oid == last_oid {
+                // This is the last commit to squash - create the squashed commit
+                // Use cherry-pick to properly merge trees
+                let mods = CommitModifications {
+                    new_message: Some(combined_message.clone()),
+                    ..Default::default()
+                };
+                let new_oid = cherry_pick(repo, commit_oid, current_parent, &mods)?;
+                current_parent = new_oid;
+                println!("Squashed {} commits -> {}", oids.len(), &new_oid.to_string()[..7]);
+            }
+            // Skip intermediate squash commits
+        } else {
+            // Regular commit - cherry-pick it
+            current_parent = cherry_pick(repo, commit_oid, current_parent, &CommitModifications::default())?;
+        }
+    }
+
+    update_head(repo, current_parent)?;
+    println!("Updated HEAD: {}", &current_parent.to_string()[..7]);
 
     Ok(())
 }
@@ -376,20 +462,92 @@ fn cmd_fixup(
     commits: &[String],
     global: &GlobalOpts,
 ) -> Result<()> {
-    use rebaser::ops::squash::fixup_commits;
+    use rebaser::ops::cherry_pick::{cherry_pick, CommitModifications};
 
     let oids: Vec<_> = commits
         .iter()
         .map(|c| repo.resolve_rev(c))
         .collect::<Result<_>>()?;
 
+    if oids.len() < 2 {
+        return Err(rebaser::error::RebaserError::ConfigValidation {
+            message: "Need at least 2 commits to fixup".to_string(),
+        });
+    }
+
     if global.dry_run {
         println!("Would fixup {} commits", oids.len());
         return Ok(());
     }
 
-    let new_oid = fixup_commits(repo, &oids, None)?;
-    println!("Fixed up {} commits -> {}", oids.len(), &new_oid.to_string()[..7]);
+    let head_oid = repo.resolve_rev("HEAD")?;
+
+    // Get the range from first commit's parent to HEAD
+    let first_oid = oids[0];
+    let last_oid = *oids.last().unwrap();
+
+    // Get first commit's parent as the base
+    let first_commit = repo.inner().find_commit(first_oid)
+        .map_err(|e| rebaser::error::RebaserError::ObjectNotFound(format!("{}: {}", first_oid, e)))?;
+    let first_decoded = first_commit.decode()
+        .map_err(|e| rebaser::error::RebaserError::Git(format!("Failed to decode: {}", e)))?;
+    let base_parent: gix::ObjectId = first_decoded.parents().next()
+        .map(|p| p.into())
+        .ok_or_else(|| rebaser::error::RebaserError::ConfigValidation {
+            message: "Cannot fixup root commit".to_string(),
+        })?;
+
+    // Get first commit's message (the one we keep)
+    let keep_message = first_decoded.message.to_string();
+
+    // Get all commits from base to HEAD
+    let output = std::process::Command::new("git")
+        .args(["rev-list", "--reverse", &format!("{}..{}", base_parent, head_oid)])
+        .current_dir(repo.workdir())
+        .output()?;
+
+    if !output.status.success() {
+        return Err(rebaser::error::RebaserError::Git(format!(
+            "Failed to get commit range: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let all_oids: Vec<gix::ObjectId> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| gix::ObjectId::from_hex(l.trim().as_bytes())
+            .map_err(|e| rebaser::error::RebaserError::Git(format!("Invalid OID: {}", e))))
+        .collect::<Result<_>>()?;
+
+    // Build set of commits to fixup
+    let fixup_set: std::collections::HashSet<_> = oids.iter().copied().collect();
+
+    // Replay commits, fixing up the specified ones into the first
+    let mut current_parent = base_parent;
+
+    for commit_oid in all_oids {
+        if fixup_set.contains(&commit_oid) {
+            if commit_oid == last_oid {
+                // This is the last commit to fixup - create the combined commit
+                let mods = CommitModifications {
+                    new_message: Some(keep_message.clone()),
+                    ..Default::default()
+                };
+                let new_oid = cherry_pick(repo, commit_oid, current_parent, &mods)?;
+                current_parent = new_oid;
+                println!("Fixed up {} commits -> {}", oids.len(), &new_oid.to_string()[..7]);
+            }
+            // Skip intermediate fixup commits
+        } else {
+            // Regular commit - cherry-pick it
+            current_parent = cherry_pick(repo, commit_oid, current_parent, &CommitModifications::default())?;
+        }
+    }
+
+    update_head(repo, current_parent)?;
+    println!("Updated HEAD: {}", &current_parent.to_string()[..7]);
 
     Ok(())
 }
@@ -425,6 +583,8 @@ fn cmd_reorder(
     let new_tip = reorder_commits(repo, &oids, &order, base_parent)?;
     println!("Reordered commits. New tip: {}", &new_tip.to_string()[..7]);
 
+    update_head(repo, new_tip)?;
+
     Ok(())
 }
 
@@ -459,6 +619,8 @@ fn cmd_drop(
     let new_tip = drop_commits(repo, &all_oids, &drop_indices, base_parent)?;
     println!("Dropped {} commits. New tip: {}", drop_indices.len(), &new_tip.to_string()[..7]);
 
+    update_head(repo, new_tip)?;
+
     Ok(())
 }
 
@@ -479,6 +641,66 @@ fn update_head(repo: &Repository, new_oid: gix::ObjectId) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Rebase all commits between old_oid and head_oid onto new_oid, then update HEAD.
+/// Returns the final HEAD oid.
+fn rebase_descendants_and_update(
+    repo: &Repository,
+    old_oid: gix::ObjectId,
+    new_oid: gix::ObjectId,
+    head_oid: gix::ObjectId,
+) -> Result<gix::ObjectId> {
+    use rebaser::ops::cherry_pick::{cherry_pick, CommitModifications};
+
+    // If we modified HEAD itself, just update HEAD
+    if old_oid == head_oid {
+        update_head(repo, new_oid)?;
+        return Ok(new_oid);
+    }
+
+    // Find commits between old_oid (exclusive) and head_oid (inclusive)
+    let output = std::process::Command::new("git")
+        .args([
+            "rev-list",
+            "--reverse",
+            "--ancestry-path",
+            &format!("{}..{}", old_oid, head_oid),
+        ])
+        .current_dir(repo.workdir())
+        .output()?;
+
+    if !output.status.success() {
+        // If ancestry-path fails, old_oid might not be an ancestor of head_oid
+        // In that case, just update HEAD to new_oid
+        update_head(repo, new_oid)?;
+        return Ok(new_oid);
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let descendant_oids: Vec<gix::ObjectId> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            gix::ObjectId::from_hex(l.trim().as_bytes())
+                .map_err(|e| rebaser::error::RebaserError::Git(format!("Invalid OID: {}", e)))
+        })
+        .collect::<Result<_>>()?;
+
+    if descendant_oids.is_empty() {
+        // No descendants, just update HEAD
+        update_head(repo, new_oid)?;
+        return Ok(new_oid);
+    }
+
+    // Cherry-pick each descendant onto the new history
+    let mut current_parent = new_oid;
+    for desc_oid in descendant_oids {
+        current_parent = cherry_pick(repo, desc_oid, current_parent, &CommitModifications::default())?;
+    }
+
+    update_head(repo, current_parent)?;
+    Ok(current_parent)
 }
 
 fn get_message(
